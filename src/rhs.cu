@@ -42,6 +42,29 @@
 #include "stress.h"
 #include "damage.h"
 
+// Performance options (can be overridden with -D at compile time)
+// Reset the whole interaction list (MAX_NUM_INTERACTIONS entries per particle) in every rhs call.
+// Only needed for debugging; all readers are bounded by p.noi[i].
+#ifndef RESET_INTERACTION_LIST
+# define RESET_INTERACTION_LIST 0
+#endif
+// Launch internalForces with as many blocks as fit on the GPU (occupancy API) instead of one block
+// per multiprocessor. The old setting was tuned for GPUs with few multiprocessors.
+#ifndef INTERNAL_FORCES_FULL_OCCUPANCY
+# define INTERNAL_FORCES_FULL_OCCUPANCY 1
+#endif
+
+/* number of blocks to launch for a grid-stride kernel so that all resident slots of the GPU are used */
+template <typename Kernel>
+static int blocks_for_full_occupancy(Kernel kernel, int threadsPerBlock)
+{
+    int blocksPerSM = 0;
+    cudaVerify(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerSM, kernel, threadsPerBlock, 0));
+    if (blocksPerSM < 1)
+        blocksPerSM = 1;
+    return blocksPerSM * numberOfMultiprocessors;
+}
+
 extern int flag_force_gravity_calc;
 extern int gravity_index;
 extern __device__ int movingparticles;
@@ -110,11 +133,15 @@ __global__ void zero_all_derivatives(int *interactions)
         }
 #endif
 #endif
+#if RESET_INTERACTION_LIST
         // reset all interactions
+        // (not needed: every reader loops only up to p.noi[i], and the neighbour search rewrites
+        //  the list in every rhs call; resetting costs MAX_NUM_INTERACTIONS writes per particle)
         for (dd = 0; dd < MAX_NUM_INTERACTIONS; dd++) {
             interactions_index = (int64_t)i * MAX_NUM_INTERACTIONS + dd;
             interactions[interactions_index] = -1;
         }
+#endif
 
 #if FRAGMENTATION
         p.dddt[i] = 0.0;
@@ -188,7 +215,7 @@ void rightHandSide()
 #if DEBUG_RHS_RUNTIMES
     cudaEventRecord(start, 0);
 #endif
-    cudaVerifyKernel((zero_all_derivatives<<<numberOfMultiprocessors, NUM_THREADS_256>>>(interactions)));
+    cudaVerifyKernel((zero_all_derivatives<<<4 * numberOfMultiprocessors, NUM_THREADS_256>>>(interactions)));
 #if DEBUG_RHS_RUNTIMES
     cudaEventRecord(stop, 0);
     cudaEventSynchronize(stop);
@@ -675,7 +702,17 @@ void rightHandSide()
 #if DEBUG_RHS_RUNTIMES
     cudaEventRecord(start, 0);
 #endif
+#if INTERNAL_FORCES_FULL_OCCUPANCY
+    static int internalForcesBlocks = 0;
+    if (internalForcesBlocks == 0) {
+        internalForcesBlocks = blocks_for_full_occupancy(internalForces, NUM_THREADS_128);
+        if (param.verbose)
+            fprintf(stdout, "internalForces: launching %d blocks of %d threads\n", internalForcesBlocks, NUM_THREADS_128);
+    }
+    cudaVerifyKernel((internalForces<<<internalForcesBlocks, NUM_THREADS_128>>>(interactions)));
+#else
     cudaVerifyKernel((internalForces<<<numberOfMultiprocessors, NUM_THREADS_128>>>(interactions)));
+#endif
     //cudaVerifyKernel((internalForces<<<1, 1 >>>(interactions)));
     cudaVerify(cudaDeviceSynchronize());
 #if DEBUG_RHS_RUNTIMES

@@ -40,6 +40,10 @@ extern __device__ double dt;
 extern __device__ int isRelaxed;
 extern __device__ int blockCount;
 extern __device__ int errorSmallEnough;
+#if !RK2_LEGACY_CONTROLLER
+// was the previous attempt rejected? (then the next accepted step must not grow the timestep)
+__device__ int rk2LastStepRejected = 0;
+#endif
 extern __device__ double dtNewErrorCheck;
 extern __device__ double maxPosAbsError;
 
@@ -1460,20 +1464,24 @@ __global__ void checkError(double *maxPosAbsErrorPerBlock
             } else {
                 /* error small enough */
                 errorSmallEnough = TRUE;
-                dtNew = dt * RK2_TIMESTEP_SAFETY * pow(tmp, -0.3);
-//#if PALPHA_POROSITY
-                // do not increase more than 1.1 times for p-alpha porosity
-//                if (dtNew > 1.1 * dt)
-//                    dtNew = 1.1 * dt;
-//#else
+                dtNew = dt * RK2_TIMESTEP_SAFETY * pow(tmp, -0.3);   // tmp may be 0 -> inf, capped below
+#if RK2_LEGACY_CONTROLLER
                 // do not increase more than 5 times
                 if (dtNew > 5.0 * dt)
                     dtNew = 5.0 * dt;
-//#endif
                 // do not make timestep smaller if error small enough
                 if (dtNew < dt)
                     dtNew = dt;
+#else
+                // no growth directly after a rejected step, otherwise at most RK2_MAX_GROWTH
+                dtNew = min(dtNew, (rk2LastStepRejected ? 1.0 : RK2_MAX_GROWTH) * dt);
+                // shrink (moderately) if the accepted error was close to the limit
+                dtNew = max(dtNew, RK2_MIN_SHRINK_ACCEPTED * dt);
+#endif
             }
+#if !RK2_LEGACY_CONTROLLER
+            rk2LastStepRejected = !errorSmallEnough;
+#endif
 
             dtNewErrorCheck = dtNew;
             blockCount = 0;   // reset block count
@@ -1491,6 +1499,9 @@ __global__ void checkError(double *maxPosAbsErrorPerBlock
             p_rhs.deactivate_me_flag[i] = FALSE;
             errorSmallEnough = FALSE;
             dtNewErrorCheck = 0.1*dt;
+#if !RK2_LEGACY_CONTROLLER
+            rk2LastStepRejected = TRUE;
+#endif
         }
     }
 

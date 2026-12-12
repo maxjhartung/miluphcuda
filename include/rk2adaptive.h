@@ -63,8 +63,29 @@
 #define RK2_LOCATION_SAFETY 0.1    // this times the sml defines the min length to consider in error check for positions
 #define MIN_VEL_CHANGE_RK2 10.0    // defines min vel to consider in error check for velocities
 #define RK2_TINY_DENSITY 1e-2    // small density eps compared to typical densities
-#define RK2_TINY_ENERGY 10.0     // small energy eps compared to typical energies
+#ifndef RK2_TINY_ENERGY
+# define RK2_TINY_ENERGY 10.0     // small energy eps compared to typical energies (overridable with -D)
+#endif
 #define RK2_TIMESTEP_SAFETY 0.9    // safety factor for setting next timestep
+
+/* step size controller (all overridable with -D at compile time)
+ *   RK2_LEGACY_CONTROLLER 1 restores the original behaviour: after an accepted step the timestep never
+ *   shrinks (dt_new >= dt) and may grow up to 5x directly after a rejected step. With error estimates
+ *   close to 1 this makes the next step fail again, which led to ~50% rejected steps in impact runs.
+ *   The new controller (standard practice, e.g. Hairer, Norsett & Wanner, Sect. II.4):
+ *     - accepted step: dt_new = dt * min(RK2_MAX_GROWTH, max(RK2_MIN_SHRINK_ACCEPTED, SAFETY * err^-0.3))
+ *       i.e. the timestep may also shrink after an accepted step if the error was close to the limit
+ *     - directly after a rejected step the timestep is not allowed to grow
+ */
+#ifndef RK2_LEGACY_CONTROLLER
+# define RK2_LEGACY_CONTROLLER 0
+#endif
+#ifndef RK2_MAX_GROWTH
+# define RK2_MAX_GROWTH 5.0
+#endif
+#ifndef RK2_MIN_SHRINK_ACCEPTED
+# define RK2_MIN_SHRINK_ACCEPTED 0.2
+#endif
 #define SMALLEST_DT_ALLOWED 1e-16  // simulation aborts if timestep falls below
 #define RK2_MAX_DAMAGE_CHANGE 0.15   // max allowed (absolute) damage (DIM-root of tensile) change per timestep (for RK2_USE_DAMAGE_LIMIT)
 //#define RK2_MAX_ALPHA_CHANGE 2e-3    // max allowed (absolute) distention change per timestep (for RK2_LIMIT_ALPHA_CHANGE)
