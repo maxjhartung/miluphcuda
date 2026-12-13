@@ -66,7 +66,9 @@
 #ifndef RK2_TINY_ENERGY
 # define RK2_TINY_ENERGY 10.0     // small energy eps compared to typical energies (overridable with -D)
 #endif
-#define RK2_TIMESTEP_SAFETY 0.9    // safety factor for setting next timestep
+#ifndef RK2_TIMESTEP_SAFETY
+# define RK2_TIMESTEP_SAFETY 0.9    // safety factor for setting next timestep (overridable with -D)
+#endif
 
 /* step size controller (all overridable with -D at compile time)
  *   RK2_LEGACY_CONTROLLER 1 restores the original behaviour: after an accepted step the timestep never

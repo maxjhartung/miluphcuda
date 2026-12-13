@@ -1196,3 +1196,202 @@ __device__ void redo_NeighbourSearch(int particle_id, int *interactions)
 	p.noi[i] = numberOfInteractions;
 }
 #endif //SML_CORRECTION
+
+
+#if NL_ACTIVE
+/*
+ * Neighbour list reuse (Verlet list with skin)
+ *
+ * Instead of walking the tree in every rhs call, a candidate list is built with an enlarged search radius
+ * H_i = (1 + skin) h_i. As long as every particle satisfies
+ *     h_i(now) + 2 * max_k |x_k(now) - x_k(build)|  <=  H_i
+ * every pair (i,j) with |x_i - x_j| < min(h_i, h_j) is guaranteed to be in the candidate list of i
+ * (|x_i - x_j|(build) <= |x_i - x_j|(now) + 2 max displacement). The exact interaction list is then
+ * obtained by a cheap filter over the candidates with the same criterion as nearNeighbourSearch.
+ */
+
+__device__ unsigned long long nl_maxDisp2Bits;   // max squared displacement since build (as double bits, >= 0)
+__device__ unsigned long long nl_minSlackBits;   // min over particles of H_i - h_i (as double bits, >= 0)
+__device__ int nl_invalid;                        // set if some particle has h_i > H_i
+__device__ int nl_overflow;                       // set if a candidate list overflowed during build
+
+__global__ void nl_buildCandidates(int *cand, int *ncand, double *xb, double *yb, double *zb, double *Hb,
+                                   double skinfactor)
+{
+    register int64_t cand_index;
+    register int i, inc, nodeIndex, depth, childNumber, child;
+    register double x, y, z, interactionDistance, dx, dy, dz, r, d;
+    register int currentNodeIndex[MAXDEPTH];
+    register int currentChildNumber[MAXDEPTH];
+    register int numberOfCandidates;
+
+    inc = blockDim.x * gridDim.x;
+    for (i = threadIdx.x + blockIdx.x * blockDim.x; i < numParticles; i += inc) {
+        x = p.x[i];
+        y = p.y[i];
+        z = p.z[i];
+        double H = p.h[i] * skinfactor;
+        double Hj;
+        xb[i] = x; yb[i] = y; zb[i] = z; Hb[i] = H;
+        depth = 0;
+        currentNodeIndex[depth] = numNodes - 1;
+        currentChildNumber[depth] = 0;
+        numberOfCandidates = 0;
+        r = radius * 0.5;
+        interactionDistance = (r + H);
+
+        do {
+            childNumber = currentChildNumber[depth];
+            nodeIndex = currentNodeIndex[depth];
+            while (childNumber < numChildren) {
+                child = childList[childListIndex(nodeIndex, childNumber)];
+                childNumber++;
+                if (child != EMPTY && child != i) {
+                    dx = x - p.x[child];
+                    dy = y - p.y[child];
+                    dz = z - p.z[child];
+                    if (child < numParticles) {
+                        // ignored particles are kept as candidates; the filter skips them
+                        d = dx*dx + dy*dy + dz*dz;
+                        Hj = p.h[child] * skinfactor;
+                        if (d < H*H && d < Hj*Hj) {
+                            if (numberOfCandidates < NL_MAX_CANDIDATES) {
+                                cand_index = (int64_t)i * NL_MAX_CANDIDATES + numberOfCandidates;
+                                cand[cand_index] = child;
+                            }
+                            numberOfCandidates++;
+                        }
+                    } else if (fabs(dx) < interactionDistance && fabs(dy) < interactionDistance
+                               && fabs(dz) < interactionDistance) {
+                        currentChildNumber[depth] = childNumber;
+                        currentNodeIndex[depth] = nodeIndex;
+                        depth++;
+                        r *= 0.5;
+                        interactionDistance = (r + H);
+                        if (depth >= MAXDEPTH) {
+                            printf("Error, maxdepth reached!");
+                            assert(depth < MAXDEPTH);
+                        }
+                        childNumber = 0;
+                        nodeIndex = child;
+                    }
+                }
+            }
+            depth--;
+            r *= 2.0;
+            interactionDistance = (r + H);
+        } while (depth >= 0);
+
+        if (numberOfCandidates > NL_MAX_CANDIDATES) {
+            nl_overflow = 1;
+            numberOfCandidates = NL_MAX_CANDIDATES;
+        }
+        ncand[i] = numberOfCandidates;
+    }
+}
+
+/* checks whether the candidate lists are still guaranteed to contain all interaction partners */
+__global__ void nl_checkValidity(double *xb, double *yb, double *zb, double *Hb)
+{
+    int i, inc;
+    double maxd2 = 0.0, minslack = 1e300;
+    inc = blockDim.x * gridDim.x;
+    for (i = threadIdx.x + blockIdx.x * blockDim.x; i < numParticles; i += inc) {
+        if (p_rhs.materialId[i] == EOS_TYPE_IGNORE)
+            continue;
+        double dx = p.x[i] - xb[i];
+        double dy = p.y[i] - yb[i];
+        double dz = p.z[i] - zb[i];
+        maxd2 = max(maxd2, dx*dx + dy*dy + dz*dz);
+        double slack = Hb[i] - p.h[i];
+        if (slack < 0.0)
+            nl_invalid = 1;
+        else
+            minslack = min(minslack, slack);
+    }
+    // warp reduction, then one atomic per warp (non-negative doubles order like their bit patterns)
+    for (int off = 16; off > 0; off /= 2) {
+        maxd2 = max(maxd2, __shfl_down_sync(0xffffffff, maxd2, off));
+        minslack = min(minslack, __shfl_down_sync(0xffffffff, minslack, off));
+    }
+    if ((threadIdx.x & 31) == 0) {
+        atomicMax(&nl_maxDisp2Bits, (unsigned long long)__double_as_longlong(maxd2));
+        atomicMin(&nl_minSlackBits, (unsigned long long)__double_as_longlong(minslack));
+    }
+}
+
+/* exact interaction lists from the candidate lists, same criterion and side effects as nearNeighbourSearch */
+__global__ void nl_filterCandidates(int *cand, int *ncand, int *interactions)
+{
+    int i, inc, k, j, n, numberOfInteractions;
+    double x, y, z, dx, dy, dz, d, sml, smlj;
+    inc = blockDim.x * gridDim.x;
+    for (i = threadIdx.x + blockIdx.x * blockDim.x; i < numParticles; i += inc) {
+        x = p.x[i]; y = p.y[i]; z = p.z[i];
+        sml = p.h[i];
+        n = ncand[i];
+        numberOfInteractions = 0;
+        for (k = 0; k < n; k++) {
+            j = cand[(int64_t)i * NL_MAX_CANDIDATES + k];
+            if (p_rhs.materialId[j] == EOS_TYPE_IGNORE)
+                continue;
+            dx = x - p.x[j];
+            dy = y - p.y[j];
+            dz = z - p.z[j];
+            d = dx*dx + dy*dy + dz*dz;
+            smlj = p.h[j];
+            if (d < sml*sml && d < smlj*smlj) {
+                interactions[(int64_t)i * MAX_NUM_INTERACTIONS + numberOfInteractions] = j;
+                numberOfInteractions++;
+                if (numberOfInteractions >= MAX_NUM_INTERACTIONS) {
+#if TOO_MANY_INTERACTIONS_KILL_PARTICLE
+                    printf("setting the smoothing length for particle %d to 0!\n", i);
+                    p.h[i] = 0.0;
+                    p_rhs.materialId[i] = EOS_TYPE_IGNORE;
+                    numberOfInteractions = 0;
+#else
+                    assert(numberOfInteractions < MAX_NUM_INTERACTIONS);
+#endif
+                    break;
+                }
+            }
+        }
+        p.noi[i] = numberOfInteractions;
+    }
+}
+
+#if NL_VERIFY
+__device__ unsigned long long nl_verifyMismatches = 0;
+/* compares the filtered lists with reference lists from the tree walk (debugging aid) */
+__global__ void nl_verify(int *interactions, int *ref, int *refnoi)
+{
+    int i, inc, a, b, found, n;
+    inc = blockDim.x * gridDim.x;
+    for (i = threadIdx.x + blockIdx.x * blockDim.x; i < numParticles; i += inc) {
+        if (p_rhs.materialId[i] == EOS_TYPE_IGNORE)
+            continue;
+        n = p.noi[i];
+        if (n != refnoi[i]) {
+            atomicAdd(&nl_verifyMismatches, 1ULL);
+            continue;
+        }
+        for (a = 0; a < n; a++) {
+            found = 0;
+            for (b = 0; b < n; b++)
+                if (interactions[(int64_t)i*MAX_NUM_INTERACTIONS + a] == ref[(int64_t)i*MAX_NUM_INTERACTIONS + b]) { found = 1; break; }
+            if (!found) {
+                atomicAdd(&nl_verifyMismatches, 1ULL);
+                break;
+            }
+        }
+    }
+}
+
+__global__ void nl_copyNoi(int *dst)
+{
+    int i, inc = blockDim.x * gridDim.x;
+    for (i = threadIdx.x + blockIdx.x * blockDim.x; i < numParticles; i += inc)
+        dst[i] = p.noi[i];
+}
+#endif
+#endif // NEIGHBOUR_LIST_REUSE

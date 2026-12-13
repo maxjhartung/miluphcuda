@@ -65,6 +65,101 @@ static int blocks_for_full_occupancy(Kernel kernel, int threadsPerBlock)
     return blocksPerSM * numberOfMultiprocessors;
 }
 
+#if NL_ACTIVE
+/*
+ * Neighbour search with reuse of candidate lists (see tree.cu). Falls back to the plain tree walk
+ * if a candidate list overflows; the skin is then halved for later builds.
+ */
+static int *nl_cand = NULL, *nl_ncand = NULL;
+static double *nl_xb = NULL, *nl_yb = NULL, *nl_zb = NULL, *nl_Hb = NULL;
+static int nl_valid = 0;
+static double nl_skin = NL_SKIN;
+static long nl_builds = 0, nl_reuses = 0, nl_fallbacks = 0;
+
+static void nl_report(void)
+{
+    fprintf(stdout, "neighbour list reuse: %ld builds, %ld reuses, %ld fallbacks to tree walk, final skin %g\n",
+            nl_builds, nl_reuses, nl_fallbacks, nl_skin);
+# if NL_VERIFY
+    unsigned long long mism = 0;
+    cudaMemcpyFromSymbol(&mism, nl_verifyMismatches, sizeof(mism));
+    fprintf(stdout, "neighbour list verification: %llu particle lists differ from the tree walk\n", mism);
+# endif
+}
+
+static void neighbour_search_with_list_reuse(int *interactions)
+{
+    const int blocks = numberOfMultiprocessors * 4;
+    if (nl_cand == NULL) {
+        cudaVerify(cudaMalloc((void **) &nl_cand, (size_t) numberOfParticles * NL_MAX_CANDIDATES * sizeof(int)));
+        cudaVerify(cudaMalloc((void **) &nl_ncand, (size_t) numberOfParticles * sizeof(int)));
+        cudaVerify(cudaMalloc((void **) &nl_xb, (size_t) numberOfParticles * sizeof(double)));
+        cudaVerify(cudaMalloc((void **) &nl_yb, (size_t) numberOfParticles * sizeof(double)));
+        cudaVerify(cudaMalloc((void **) &nl_zb, (size_t) numberOfParticles * sizeof(double)));
+        cudaVerify(cudaMalloc((void **) &nl_Hb, (size_t) numberOfParticles * sizeof(double)));
+        atexit(nl_report);
+    }
+
+    if (nl_valid) {
+        unsigned long long zero = 0ULL, big;
+        double huge = 1e300;
+        int izero = 0, invalid;
+        memcpy(&big, &huge, sizeof(double));
+        cudaVerify(cudaMemcpyToSymbol(nl_maxDisp2Bits, &zero, sizeof(zero)));
+        cudaVerify(cudaMemcpyToSymbol(nl_minSlackBits, &big, sizeof(big)));
+        cudaVerify(cudaMemcpyToSymbol(nl_invalid, &izero, sizeof(int)));
+        cudaVerifyKernel((nl_checkValidity<<<blocks, NUM_THREADS_NEIGHBOURSEARCH>>>(nl_xb, nl_yb, nl_zb, nl_Hb)));
+        unsigned long long d2bits, slackbits;
+        cudaVerify(cudaMemcpyFromSymbol(&d2bits, nl_maxDisp2Bits, sizeof(d2bits)));
+        cudaVerify(cudaMemcpyFromSymbol(&slackbits, nl_minSlackBits, sizeof(slackbits)));
+        cudaVerify(cudaMemcpyFromSymbol(&invalid, nl_invalid, sizeof(int)));
+        double maxd2, minslack;
+        memcpy(&maxd2, &d2bits, sizeof(double));
+        memcpy(&minslack, &slackbits, sizeof(double));
+        nl_valid = !invalid && 2.0 * sqrt(maxd2) <= minslack;
+    }
+
+    if (!nl_valid && nl_skin > 0.0) {
+        int izero = 0, overflow;
+        cudaVerify(cudaMemcpyToSymbol(nl_overflow, &izero, sizeof(int)));
+        cudaVerifyKernel((nl_buildCandidates<<<blocks, NUM_THREADS_NEIGHBOURSEARCH>>>(
+                        nl_cand, nl_ncand, nl_xb, nl_yb, nl_zb, nl_Hb, 1.0 + nl_skin)));
+        cudaVerify(cudaMemcpyFromSymbol(&overflow, nl_overflow, sizeof(int)));
+        nl_builds++;
+        if (overflow) {
+            nl_skin *= 0.5;
+            if (nl_skin < 0.02)
+                nl_skin = 0.0;   // give up, plain tree walk from now on
+            if (param.verbose)
+                fprintf(stdout, "neighbour list: candidate list overflow, reducing skin to %g\n", nl_skin);
+        } else {
+            nl_valid = 1;
+        }
+    } else if (nl_valid) {
+        nl_reuses++;
+    }
+
+    if (nl_valid) {
+# if NL_VERIFY
+        static int *ref = NULL, *refnoi = NULL;
+        if (ref == NULL) {
+            cudaVerify(cudaMalloc((void **) &ref, (size_t) numberOfParticles * MAX_NUM_INTERACTIONS * sizeof(int)));
+            cudaVerify(cudaMalloc((void **) &refnoi, (size_t) numberOfParticles * sizeof(int)));
+        }
+        cudaVerifyKernel((nearNeighbourSearch<<<blocks, NUM_THREADS_NEIGHBOURSEARCH>>>(ref)));
+        cudaVerifyKernel((nl_copyNoi<<<blocks, NUM_THREADS_NEIGHBOURSEARCH>>>(refnoi)));
+# endif
+        cudaVerifyKernel((nl_filterCandidates<<<blocks, NUM_THREADS_NEIGHBOURSEARCH>>>(nl_cand, nl_ncand, interactions)));
+# if NL_VERIFY
+        cudaVerifyKernel((nl_verify<<<blocks, NUM_THREADS_NEIGHBOURSEARCH>>>(interactions, ref, refnoi)));
+# endif
+    } else {
+        nl_fallbacks++;
+        cudaVerifyKernel((nearNeighbourSearch<<<blocks, NUM_THREADS_NEIGHBOURSEARCH>>>(interactions)));
+    }
+}
+#endif
+
 extern int flag_force_gravity_calc;
 extern int gravity_index;
 extern __device__ int movingparticles;
@@ -358,8 +453,12 @@ void rightHandSide()
 # if DEBUG_RHS
     printf("calling nearNeighbourSearch\n");
 # endif
+# if NL_ACTIVE
+    neighbour_search_with_list_reuse(interactions);
+# else
     cudaVerifyKernel((nearNeighbourSearch<<<numberOfMultiprocessors * 4, NUM_THREADS_NEIGHBOURSEARCH>>>(
                     interactions)));
+# endif
 #endif
     cudaVerify(cudaDeviceSynchronize());
 #if DEBUG_RHS_RUNTIMES
